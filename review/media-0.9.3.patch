@@ -1,0 +1,139 @@
+diff --git a/docs/modules/media.md b/docs/modules/media.md
+index 63a70626644db5a3e4fea5d6733dee0eb01f0e45..eb79b801d78a9dd7fcde5fd56e6110176664cef5 100644
+--- a/docs/modules/media.md
++++ b/docs/modules/media.md
+@@ -28,6 +28,8 @@
+ 
+ ## 播放器适配
+ 
++「正在播放」默认开启「播放时保持显示」。音乐和视频都按当前会话的 `playing` 请求暂停所在胶囊的自动隐藏，缓冲时跟随播放状态，暂停后重新计时。此功能需要支持 `prevent_auto_hide` 的宿主且首页已允许活动保持显示；旧宿主仍可使用播控。
++
+ 多条系统媒体会话（SMTC）并存时，优先选下表中正在播放音乐的应用。若有多款符合，先选 Windows 当前会话，再按系统列表顺序选择。明确标记为视频的会话不享受音乐优先级。没有音乐播放时跟随 Windows；若当前会话也未播放，则优先显示已暂停的适配音乐会话。
+ 
+ 订阅期间，`current()` 读取监听器发布的快照。音乐短暂停止或撤销会话时，监听器等一轮状态复查再交给其他媒体；若播放器正在换曲、标题先变或本地新歌正在加载，则等后续事件，整次交接最多等 3 秒。音乐恢复或另一款适配音乐开始播放时立即更新。未订阅的读取和播控始终按实时状态选择，交接期间的旧手势也不能控制其他会话。
+diff --git a/plugins/media/init.lua b/plugins/media/init.lua
+index 2477094e0d272ab812a6a5a93d7e0657cd1ec20b..11fdf862ed142bd3c4b5100d250958777cec4cde 100644
+--- a/plugins/media/init.lua
++++ b/plugins/media/init.lua
+@@ -3,7 +3,7 @@
+ @id          media
+ @name        正在播放
+ @description 系统媒体播控、音量与同步歌词
+-@version     0.9.2
++@version     0.9.3
+ @author      NodeLane
+ @api         1
+ @min_host    0.4.7
+@@ -21,6 +21,12 @@ type = "toggle"
+ label = "显示播放进度"
+ default = true
+ 
++[keep_visible]
++type = "toggle"
++label = "播放时保持显示"
++description = "音乐或视频播放期间，所在胶囊不自动收起。需在首页允许活动保持显示，仍遵循全屏和最大化隐藏设置。"
++default = true
++
+ [online_lyrics]
+ type = "toggle"
+ label = "联网匹配歌词"
+diff --git a/plugins/media/store/screenshots.json b/plugins/media/store/screenshots.json
+index 08b9d2363c6078b98f6ddd8ff7174f74cd455b24..0d71745bdc5dc02953c724c981e0757382ae5d3e 100644
+--- a/plugins/media/store/screenshots.json
++++ b/plugins/media/store/screenshots.json
+@@ -1 +1 @@
+-[{"url": "https://island.nodelane.net/store/media/0.9.2/expanded.png", "alt": "《海岸线》的封面和模糊背景，播放进度与剩余时间，下方依次是已喜欢的红心、上一首、暂停、下一首和音量按钮。"}]
++[{"url": "https://island-dev.nodelane.net/screenshots/6e910e425c489080db6065e5fb83e3e99baaaff80ebef086302fd00b1dbffc8a.png", "alt": "《海岸线》的封面和模糊背景，播放进度与剩余时间，下方依次是已喜欢的红心、上一首、暂停、下一首和音量按钮。"}]
+diff --git a/plugins/media/view.lua b/plugins/media/view.lua
+index 8ad928ab022032bc08d094471f0dcadc1083c0cd..2d2e0a1549e22a3c461a0de57e11f0bd3e1684b5 100644
+--- a/plugins/media/view.lua
++++ b/plugins/media/view.lua
+@@ -203,6 +203,7 @@ return function(s, cfg, actions)
+     local cover = s.images.minimal or ui.symbol("Music", { key = "cover_icon", color = s.playing and accent or color.secondary })
+     local icon = s.images.compact or ui.symbol("Music", { key = "cover_icon", color = accent })
+     return {
++        prevent_auto_hide = cfg.keep_visible and s.playing,
+         compact = {
+             leading = ui.hstack { spacing = s.compact_lyrics and 6 or p.gap.inline, icon, compact_label(s, live) },
+             trailing = waveform(26, 22),
+diff --git a/qa/host/tests/plugin_media.rs b/qa/host/tests/plugin_media.rs
+index 59f5e6c7a90dd1f82c23669c3df41e8a17bd391a..6df8aeed05bdb11553879c4ddab1d4221536141c 100644
+--- a/qa/host/tests/plugin_media.rs
++++ b/qa/host/tests/plugin_media.rs
+@@ -593,6 +593,48 @@ fn playback_id() -> ActivityId {
+     ActivityId::new("media", "playback")
+ }
+ 
++#[test]
++fn playback_holds_only_while_playing_and_respects_live_settings() {
++    let mut p = Playback::start();
++    let mut stage = playback_stage(&p);
++    let mut now = Duration::ZERO;
++    stage.handle(Input::AutoHideDock(true), now);
++    let mut present = |snapshot: ActivitySnapshot, hold: bool| {
++        assert_eq!(snapshot.prevent_auto_hide, hold);
++        assert!(!snapshot.active);
++        stage.handle(Input::Command(HostCommand::Upsert(Box::new(snapshot))), now);
++        // 超过默认隐藏延迟，检查真实插件快照能维持显示、收起并重新唤出。
++        for _ in 0..5 {
++            settle(&mut stage, &mut now);
++        }
++        assert_eq!(stage.presentation(&playback_id()).is_some(), hold);
++    };
++    for (session, hold) in [
++        ("playing", true),
++        ("paused", false),
++        ("video", true),
++        ("buffering", true),
++    ] {
++        p.session(session);
++        present(p.snapshot(), hold);
++    }
++    for enabled in [false, true] {
++        let mut settings = p.host.plugins()[0].settings.clone();
++        settings.insert("keep_visible".into(), enabled.into());
++        p.apply(settings);
++        present(p.snapshot(), enabled);
++    }
++    p.session("absent");
++    p.advance(1700);
++    assert_eq!(p.host.try_recv(), None);
++    p.session("video");
++    assert!(p.snapshot().prevent_auto_hide);
++    p.session("closed");
++    p.advance(1800);
++    assert_eq!(p.host.try_recv(), Some(HostCommand::End(playback_id())));
++    assert_eq!(p.host.unload("media"), UnloadResult::Exited);
++}
++
+ fn upsert(command: HostCommand) -> ActivitySnapshot {
+     let HostCommand::Upsert(s) = command else {
+         panic!("expected playback Upsert, got {command:?}")
+@@ -2029,7 +2071,7 @@ fn settle(stage: &mut Stage<Monospace>, now: &mut Duration) {
+     }
+ }
+ 
+-fn open_stage(p: &Playback, initial: ActivitySnapshot) -> (Stage<Monospace>, Duration) {
++fn playback_stage(p: &Playback) -> Stage<Monospace> {
+     let screen = Rect::new(0., 0., 1920., 1080.);
+     let mut stage = Stage::new(
+         Viewport {
+@@ -2039,11 +2081,16 @@ fn open_stage(p: &Playback, initial: ActivitySnapshot) -> (Stage<Monospace>, Dur
+         true,
+         Monospace,
+     );
+-    let mut now = Duration::ZERO;
+     stage.handle(
+         Input::Configure("media".into(), p.host.plugins()[0].policy.clone()),
+-        now,
++        Duration::ZERO,
+     );
++    stage
++}
++
++fn open_stage(p: &Playback, initial: ActivitySnapshot) -> (Stage<Monospace>, Duration) {
++    let mut stage = playback_stage(p);
++    let mut now = Duration::ZERO;
+     stage.handle(Input::Command(HostCommand::Upsert(Box::new(initial))), now);
+     settle(&mut stage, &mut now);
+     let dock = stage.frame().blobs[0].contour.center;
